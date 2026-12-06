@@ -19,6 +19,8 @@ import uuid
 import re
 import httpx
 import logging
+import math
+import wave
 from datetime import datetime
 
 from openai import OpenAI
@@ -139,14 +141,14 @@ def is_proxy_enabled(scope):
     """独立开关优先，未配置时兼容旧的 enabled 字段。"""
     return bool(proxy_config.get(f'{scope}_enabled', proxy_config.get('enabled', False)))
 
-logger.info(f"代理开关: LLM={is_proxy_enabled('llm')}, 媒体下载={is_proxy_enabled('media')}")
+logger.info(f"代理开关: LLM={is_proxy_enabled('llm')}, 媒体下载={is_proxy_enabled('media')}, TTS={is_proxy_enabled('tts')}")
 
 # 清除系统代理环境变量，防止自动读取系统代理
 for key in ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']:
     os.environ.pop(key, None)
 
 # 如果未启用代理，设置空的环境变量强制禁用
-if not (is_proxy_enabled('llm') or is_proxy_enabled('media')):
+if not any(is_proxy_enabled(scope) for scope in ('llm', 'media', 'tts')):
     os.environ['NO_PROXY'] = '*'
     os.environ['no_proxy'] = '*'
     logger.info("代理已禁用，使用直连模式")
@@ -469,34 +471,125 @@ async def get_answers_only(item: LLMItem):
         return JSONResponse(status_code=500, content={"message": str(e)})
 
 
-# === TTS 语音合成 (Piper TTS) ===
+# === TTS 语音合成 ===
 
 class TTSItem(BaseModel):
     text: str
     length_scale: float = None  # 语速控制: <1.0加快, >1.0减慢, None则使用配置默认值
 
 _tts_config = config.get('tts', {})
+_tts_backend = _tts_config.get('backend', 'local')
 _tts_default_length_scale = _tts_config.get('length_scale', 1.0)
 AUDIO_DIR = _tts_config.get('output_dir', './audio_files')
 os.makedirs(AUDIO_DIR, exist_ok=True)
 
-# 启动时加载 Piper 模型
-_tts_model_path = _tts_config.get('model', './models/en_US-lessac-medium.onnx')
 _piper_voice = None
+if _tts_backend == 'local':
+    _tts_model_path = _tts_config.get('model', './models/en_US-lessac-medium.onnx')
+    try:
+        from piper import PiperVoice
+        _piper_voice = PiperVoice.load(_tts_model_path)
+        logger.info(f"Piper TTS 模型加载成功: {_tts_model_path}")
+    except Exception as e:
+        logger.error(f"Piper TTS 模型加载失败: {e}")
 
-try:
-    from piper import PiperVoice
-    import wave as wave_module
-    _piper_voice = PiperVoice.load(_tts_model_path)
-    logger.info(f"Piper TTS 模型加载成功: {_tts_model_path}")
-except Exception as e:
-    logger.error(f"Piper TTS 模型加载失败: {e}")
+
+async def generate_remote_tts(text, length_scale):
+    settings = _tts_config.get('api', {})
+    key = settings.get('api_key') or os.getenv('OPENROUTER_API_KEY')
+    if not key:
+        raise ValueError("请设置 OPENROUTER_API_KEY 或 tts.api.api_key")
+
+    base_url = settings.get('base_url', 'https://openrouter.ai/api/v1')
+    response_format = settings.get('response_format', 'mp3')
+    if response_format not in ('mp3', 'wav', 'pcm'):
+        raise ValueError("tts.api.response_format 必须是 mp3、wav 或 pcm")
+    sample_rate = settings.get('pcm_sample_rate')
+    if response_format == 'pcm' and (type(sample_rate) is not int or sample_rate <= 0):
+        raise ValueError("PCM 模式需要在 tts.api.pcm_sample_rate 中配置音频采样率")
+
+    payload = {
+        'model': settings.get('model', 'fish-audio/s2.1-pro-free:free'),
+        'input': text,
+        'response_format': response_format,
+    }
+    if voice := settings.get('voice'):
+        payload['voice'] = voice
+    if length_scale != 1:
+        # Piper 使用时长倍数，远程 API 使用语速倍数。
+        payload['speed'] = 1 / length_scale
+
+    proxy = None
+    if is_proxy_enabled('tts'):
+        proxy = proxy_config.get('https') or proxy_config.get('http') or None
+    async with httpx.AsyncClient(
+        proxy=proxy, trust_env=False, timeout=settings.get('timeout', 60)
+    ) as client:
+        response = await client.post(
+            f"{base_url.rstrip('/')}/audio/speech",
+            headers={'Authorization': f'Bearer {key}'},
+            json=payload,
+        )
+        response.raise_for_status()
+
+    content_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    audio = response.content
+    if not audio or not (content_type.startswith('audio/') or content_type == 'application/octet-stream'):
+        raise httpx.RequestError("TTS API 返回了空响应或非音频内容")
+    if response_format == 'pcm' and len(audio) % 2:
+        raise httpx.RequestError("TTS API 返回了不完整的 16 位 PCM 音频")
+
+    extension = 'wav' if response_format == 'pcm' else response_format
+    filename = f"{uuid.uuid4()}.{extension}"
+    output_path = os.path.join(AUDIO_DIR, filename)
+    temp_path = output_path + '.tmp'
+    try:
+        if response_format == 'pcm':
+            with wave.open(temp_path, 'wb') as wav_file:
+                wav_file.setparams((1, 2, sample_rate, 0, 'NONE', 'not compressed'))
+                wav_file.writeframes(audio)
+        else:
+            with open(temp_path, 'wb') as audio_file:
+                audio_file.write(audio)
+        os.replace(temp_path, output_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    return filename
 
 
 @app.post("/api/tts/generate")
 async def tts_generate(item: TTSItem):
     request_id = str(uuid.uuid4())[:8]
     length_scale = item.length_scale if item.length_scale is not None else _tts_default_length_scale
+    if _tts_backend == 'api':
+        if not item.text.strip() or not math.isfinite(length_scale) or length_scale <= 0:
+            return JSONResponse(status_code=422, content={"message": "请输入文本和有效的语速"})
+        try:
+            filename = await generate_remote_tts(item.text, length_scale)
+        except ValueError as e:
+            logger.error(f"[{request_id}] TTS API 配置有误")
+            return JSONResponse(status_code=500, content={"message": str(e)})
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            logger.warning(f"[{request_id}] TTS API 请求失败 | HTTP {status}")
+            return JSONResponse(status_code=429 if status == 429 else 502,
+                                content={"message": f"TTS API 请求失败（HTTP {status}）"})
+        except httpx.TimeoutException:
+            logger.warning(f"[{request_id}] TTS API 请求超时")
+            return JSONResponse(status_code=504, content={"message": "TTS API 请求超时"})
+        except httpx.RequestError:
+            logger.warning(f"[{request_id}] TTS API 连接失败或返回了无效音频")
+            return JSONResponse(status_code=502, content={"message": "TTS API 连接失败或返回了无效音频"})
+        except OSError:
+            logger.exception(f"[{request_id}] TTS API 音频保存失败")
+            return JSONResponse(status_code=500, content={"message": "音频保存失败"})
+        logger.info(f"[{request_id}] TTS API 生成完成 | 文件: {filename}")
+        return {"audio_url": f"/api/audio/{filename}"}
+
+    if _tts_backend != 'local':
+        return JSONResponse(status_code=500, content={"message": "tts.backend 必须是 local 或 api"})
+
     text_preview = item.text[:80] + ('...' if len(item.text) > 80 else '')
     logger.info(f"[{request_id}] TTS生成请求 | length_scale: {length_scale} | 文本: {text_preview}")
 
@@ -509,7 +602,7 @@ async def tts_generate(item: TTSItem):
         output_path = os.path.join(AUDIO_DIR, filename)
 
         syn_config = SynthesisConfig(length_scale=length_scale)
-        with wave_module.open(output_path, "wb") as wav_file:
+        with wave.open(output_path, "wb") as wav_file:
             _piper_voice.synthesize_wav(item.text, wav_file, syn_config=syn_config)
 
         file_size = os.path.getsize(output_path)

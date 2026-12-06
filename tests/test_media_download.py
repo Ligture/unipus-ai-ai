@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 import requests
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 PAYLOAD = bytes(range(256)) * 128
@@ -128,9 +129,8 @@ class DownloadTests(unittest.TestCase):
         from starlette.responses import JSONResponse
         from media_download import download_media
         source = ast.parse((Path(__file__).resolve().parents[1] / "api.py").read_text(encoding="utf-8"))
-        function = next(node for node in source.body if isinstance(node, ast.FunctionDef)
-                        and node.name == '_' + endpoint)
-        function.decorator_list = []
+        functions = [node for node in source.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {'_' + endpoint, '_transcribe_media'}]
         self.transcribed = []
 
         def transcribe(filename, **kwargs):
@@ -143,17 +143,18 @@ class DownloadTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr="")
 
         context = {"Item": SimpleNamespace, "uuid": uuid, "logger": Mock(), "tempfile": tempfile,
-                   "os": os, "json": json, "download_media": download_media,
+                   "os": os, "Path": Path, "httpx": httpx, "download_media": download_media,
+                   "asr_backend": "local", "asr_api": {},
                    "get_requests_proxies": lambda: {"http": None, "https": None},
                    "JSONResponse": JSONResponse, "model": SimpleNamespace(transcribe=transcribe),
                    "subprocess": SimpleNamespace(run=extract)}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), "api.py", "exec"), context)
-        factory = tempfile.NamedTemporaryFile
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "api.py", "exec"), context)
+        factory = tempfile.TemporaryDirectory
 
         def temporary(**kwargs):
             return factory(dir=self.directory.name, **kwargs)
 
-        with patch.object(tempfile, "NamedTemporaryFile", side_effect=temporary):
+        with patch.object(tempfile, "TemporaryDirectory", side_effect=temporary):
             return context['_' + endpoint](SimpleNamespace(file_url=self.url(path)))
 
     def test_audio_endpoint_recovers_and_cleans_up(self):

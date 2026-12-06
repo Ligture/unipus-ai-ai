@@ -59,6 +59,16 @@ class CacheTests(unittest.TestCase):
         self.assertNotEqual(config_version('./base'), config_version('./other'))
         self.assertNotEqual(config_version('./base', '1'), config_version('./base', '2'))
 
+    def test_remote_version_tracks_provider_model_and_response_format(self):
+        remote = ('https://openrouter.ai/api/v1', 'openai/whisper-large-v3-turbo', 'verbose_json')
+        version = config_version('./base', remote=remote)
+        self.assertNotEqual(version, config_version('./base'))
+        self.assertEqual(version, config_version('./other', remote=remote))
+        for index, setting in enumerate(('https://example.com/v1', 'whisper-1', 'json')):
+            changed = list(remote)
+            changed[index] = setting
+            self.assertNotEqual(version, config_version('./base', remote=changed))
+
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

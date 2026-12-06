@@ -16,9 +16,10 @@ def valid_transcript(value):
             and any(s['text'].strip() for s in value['transcription']))
 
 
-def config_version(model_path, revision='1'):
-    return hashlib.sha256(json.dumps([str(Path(model_path).resolve()),
-                                    {'beam_size': 5}, str(revision)]).encode()).hexdigest()
+def config_version(model_path, revision='1', *, remote=None):
+    settings = (['api', *remote] if remote is not None
+                else [str(Path(model_path).resolve()), {'beam_size': 5}])
+    return hashlib.sha256(json.dumps([*settings, str(revision)]).encode()).hexdigest()
 
 
 class TranscriptCache:

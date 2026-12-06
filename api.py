@@ -6,7 +6,6 @@ import tempfile
 from fastapi import FastAPI, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
-from faster_whisper import WhisperModel
 import shutil
 import os
 import uvicorn
@@ -22,6 +21,7 @@ import logging
 import math
 import wave
 from datetime import datetime
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -141,14 +141,15 @@ def is_proxy_enabled(scope):
     """独立开关优先，未配置时兼容旧的 enabled 字段。"""
     return bool(proxy_config.get(f'{scope}_enabled', proxy_config.get('enabled', False)))
 
-logger.info(f"代理开关: LLM={is_proxy_enabled('llm')}, 媒体下载={is_proxy_enabled('media')}, TTS={is_proxy_enabled('tts')}")
+proxy_scopes = ('llm', 'media', 'tts', 'asr')
+logger.info("代理开关: %s", ", ".join(f"{scope}={is_proxy_enabled(scope)}" for scope in proxy_scopes))
 
 # 清除系统代理环境变量，防止自动读取系统代理
 for key in ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']:
     os.environ.pop(key, None)
 
 # 如果未启用代理，设置空的环境变量强制禁用
-if not any(is_proxy_enabled(scope) for scope in ('llm', 'media', 'tts')):
+if not any(is_proxy_enabled(scope) for scope in proxy_scopes):
     os.environ['NO_PROXY'] = '*'
     os.environ['no_proxy'] = '*'
     logger.info("代理已禁用，使用直连模式")
@@ -156,8 +157,8 @@ else:
     logger.info(f"代理已启用: http={proxy_config.get('http')}, https={proxy_config.get('https')}")
 
 # 创建httpx客户端（支持代理配置）
-def create_http_client():
-    if is_proxy_enabled('llm'):
+def create_http_client(scope='llm'):
+    if is_proxy_enabled(scope):
         http_proxy = proxy_config.get('http', '')
         https_proxy = proxy_config.get('https', '')
         proxy_url = https_proxy or http_proxy
@@ -180,20 +181,27 @@ def get_requests_proxies():
             }
     return {'http': None, 'https': None}
 
-# 配置 Whisper 模型
+# 配置音频识别后端
+asr_config = config.get('asr', {})
+asr_backend = asr_config.get('backend', 'local')
+asr_api = asr_config.get('api', {})
+asr_base_url = asr_api.get('base_url', 'https://openrouter.ai/api/v1').rstrip('/')
+asr_model = asr_api.get('model', 'openai/whisper-large-v3-turbo')
+asr_response_format = asr_api.get('response_format', 'verbose_json')
 whisper_model_path = config.get('whisper_model', './base')
-logger.info(f"正在加载 Whisper 模型: {whisper_model_path}")
-try:
-    model = WhisperModel(whisper_model_path, device="cuda", compute_type="float16")
-    logger.info("Whisper 模型加载成功 (CUDA float16)")
-except Exception as e:
-    logger.error(f"Whisper CUDA 加载失败: {e}，尝试 CPU 模式...")
+if asr_backend == 'local':
+    from faster_whisper import WhisperModel
+
+    logger.info(f"正在加载 Whisper 模型: {whisper_model_path}")
     try:
+        model = WhisperModel(whisper_model_path, device="cuda", compute_type="float16")
+        logger.info("Whisper 模型加载成功 (CUDA float16)")
+    except Exception as e:
+        logger.warning(f"Whisper CUDA 加载失败: {e}，尝试 CPU 模式...")
         model = WhisperModel(whisper_model_path, device="cpu", compute_type="int8")
         logger.info("Whisper 模型加载成功 (CPU int8)")
-    except Exception as e2:
-        logger.critical(f"Whisper 模型加载完全失败: {e2}")
-        raise
+elif asr_backend != 'api':
+    raise ValueError("asr.backend 必须是 local 或 api")
 
 
 class Item(BaseModel):
@@ -207,7 +215,8 @@ transcription_service = TranscriptionService(
                     enabled=cache_config.get('enabled', True),
                     ttl_days=cache_config.get('ttl_days', 7),
                     max_entries=cache_config.get('max_entries', 500), logger=logger),
-    config_version(whisper_model_path, cache_config.get('version', '1')))
+    config_version(whisper_model_path, cache_config.get('version', '1'),
+                   remote=(asr_base_url, asr_model, asr_response_format) if asr_backend == 'api' else None))
 
 class LLMItem(BaseModel):
     transcript: str
@@ -222,47 +231,7 @@ async def transcribe_audio(file_url: Item):
 
 
 def _transcribe_audio(file_url: Item):
-    request_id = str(uuid.uuid4())[:8]
-    logger.info(f"[{request_id}] 音频转录请求 | URL: {file_url.file_url[:100]}")
-
-    tmp_file = None
-    try:
-        logger.debug(f"[{request_id}] 下载音频: {file_url.file_url}")
-        tmp_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
-        tmp_file.close()
-        size = download_media(file_url.file_url, tmp_file.name,
-                              proxies=get_requests_proxies(), logger=logger)
-        logger.info(f"[{request_id}] 音频下载完成 | 大小: {size} bytes")
-    except Exception as e:
-        logger.error(f"[{request_id}] 音频下载失败: {e}")
-        if tmp_file and os.path.exists(tmp_file.name):
-            os.unlink(tmp_file.name)
-        return JSONResponse(status_code=500, content={"message": str(e)})
-
-    try:
-        logger.info(f"[{request_id}] 开始 Whisper 转录...")
-        segments, info = model.transcribe(tmp_file.name, beam_size=5)
-
-        results = [{
-            "start": segment.start,
-            "end": segment.end,
-            "text": segment.text
-        } for segment in segments]
-
-        logger.info(f"[{request_id}] 转录完成 | 语言: {info.language} | 概率: {info.language_probability:.2f} | 片段数: {len(results)}")
-        logger.debug(f"[{request_id}] 转录内容: {json.dumps(results, ensure_ascii=False)[:500]}")
-
-        return JSONResponse(content={
-            "language": info.language,
-            "language_probability": info.language_probability,
-            "transcription": results
-        })
-    except Exception as e:
-        logger.error(f"[{request_id}] 转录失败: {e}", exc_info=True)
-        return JSONResponse(status_code=500, content={"message": str(e)})
-    finally:
-        if tmp_file and os.path.exists(tmp_file.name):
-            os.unlink(tmp_file.name)
+    return _transcribe_media(file_url, 'audio')
 
 
 @app.post("/api/transcribe/video")
@@ -273,60 +242,94 @@ async def transcribe_from_video(file_url: Item):
 
 
 def _transcribe_from_video(file_url: Item):
+    return _transcribe_media(file_url, 'video')
+
+
+def _transcribe_media(item, kind):
     request_id = str(uuid.uuid4())[:8]
-    logger.info(f"[{request_id}] 视频转录请求 | URL: {file_url.file_url[:100]}")
+    remote = asr_backend == 'api'
+    key = asr_api.get('api_key') or os.getenv('OPENROUTER_API_KEY')
+    if remote and not key:
+        return JSONResponse(status_code=500, content={"message": "请设置 OPENROUTER_API_KEY 或 asr.api.api_key"})
+    if remote and asr_response_format not in ('json', 'verbose_json'):
+        return JSONResponse(status_code=500, content={"message": "asr.api.response_format 必须是 json 或 verbose_json"})
 
-    tmp_video = None
-    tmp_audio = None
     try:
-        logger.debug(f"[{request_id}] 下载视频: {file_url.file_url}")
-        tmp_video = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False)
-        tmp_video.close()
-        size = download_media(file_url.file_url, tmp_video.name,
-                              proxies=get_requests_proxies(), logger=logger)
-        logger.info(f"[{request_id}] 视频下载完成 | 大小: {size} bytes")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source = Path(temp_dir) / ('input.mp4' if kind == 'video' else 'input.wav')
+            size = download_media(item.file_url, str(source), proxies=get_requests_proxies(), logger=logger)
+            logger.info(f"[{request_id}] 下载完成 | 类型: {kind} | 大小: {size} bytes")
 
-        tmp_audio = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
-        tmp_audio.close()
+            audio = source
+            if remote or kind == 'video':
+                audio = source.with_name('speech.mp3' if remote else 'speech.wav')
+                encoding = ['-ac', '1', '-ar', '16000', '-codec:a', 'libmp3lame', '-b:a', '48k'] if remote else [
+                    '-acodec', 'pcm_s16le']
+                result = subprocess.run(
+                    ['ffmpeg', '-y', '-i', str(source), '-vn', *encoding, str(audio)],
+                    capture_output=True, text=True, errors='replace',
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(f"FFmpeg 音频处理失败（退出码 {result.returncode}）: {result.stderr[-300:]}")
 
-        logger.info(f"[{request_id}] FFmpeg 提取音频...")
-        result = subprocess.run(
-            ['ffmpeg', '-y', '-i', tmp_video.name, '-vn', '-acodec', 'pcm_s16le', tmp_audio.name],
-            capture_output=True, text=True
+            if remote:
+                if audio.stat().st_size > 25_000_000:
+                    return JSONResponse(status_code=413, content={"message": "上传音频超过 25 MB，请缩短后重试"})
+                body = _transcribe_remote(audio, key)
+            else:
+                segments, info = model.transcribe(str(audio), beam_size=5)
+                body = {
+                    'language': info.language,
+                    'language_probability': info.language_probability,
+                    'transcription': [{'start': s.start, 'end': s.end, 'text': s.text} for s in segments],
+                }
+            logger.info(f"[{request_id}] 转录完成 | 后端: {asr_backend} | 片段数: {len(body['transcription'])}")
+            return JSONResponse(content=body)
+    except httpx.HTTPStatusError as e:
+        status = e.response.status_code
+        logger.warning(f"[{request_id}] 远程转录失败 | HTTP {status}")
+        return JSONResponse(status_code=status if status in (413, 429) else 502,
+                            content={"message": f"远程转录失败（HTTP {status}）"})
+    except httpx.TimeoutException:
+        return JSONResponse(status_code=504, content={"message": "远程转录超时"})
+    except httpx.RequestError:
+        return JSONResponse(status_code=502, content={"message": "远程转录连接失败或响应无效"})
+    except Exception as e:
+        logger.exception(f"[{request_id}] 转录失败")
+        return JSONResponse(status_code=500, content={"message": str(e)})
+
+
+def _transcribe_remote(audio_path, key):
+    with create_http_client('asr') as client, audio_path.open('rb') as audio:
+        response = client.post(
+            f"{asr_base_url}/audio/transcriptions",
+            headers={'Authorization': f'Bearer {key}'},
+            data={'model': asr_model, 'response_format': asr_response_format},
+            files={'file': (audio_path.name, audio, 'audio/mpeg')},
+            timeout=asr_api.get('timeout', 90),
         )
-
-        if result.returncode != 0:
-            raise Exception(f"FFmpeg 退出码: {result.returncode} | {result.stderr[:300]}")
-    except Exception as e:
-        logger.error(f"[{request_id}] 视频处理失败: {e}")
-        for f in [tmp_video, tmp_audio]:
-            if f and os.path.exists(f.name):
-                os.unlink(f.name)
-        return JSONResponse(status_code=500, content={"message": str(e)})
+        response.raise_for_status()
 
     try:
-        logger.info(f"[{request_id}] 开始 Whisper 转录...")
-        segments, info = model.transcribe(tmp_audio.name, beam_size=5)
+        payload = response.json()
+    except ValueError as e:
+        raise httpx.RequestError("转录响应不是 JSON") from e
+    if not isinstance(payload, dict) or not isinstance(payload.get('text'), str):
+        raise httpx.RequestError("转录响应缺少文本")
 
-        results = [{
-            "start": segment.start,
-            "end": segment.end,
-            "text": segment.text
-        } for segment in segments]
-
-        logger.info(f"[{request_id}] 转录完成 | 语言: {info.language} | 片段数: {len(results)}")
-        return JSONResponse(content={
-            "language": info.language,
-            "language_probability": info.language_probability,
-            "transcription": results
-        })
-    except Exception as e:
-        logger.error(f"[{request_id}] 转录失败: {e}", exc_info=True)
-        return JSONResponse(status_code=500, content={"message": str(e)})
-    finally:
-        for f in [tmp_video, tmp_audio]:
-            if f and os.path.exists(f.name):
-                os.unlink(f.name)
+    raw_segments = payload.get('segments')
+    segments = [
+        {'start': s.get('start'), 'end': s.get('end'), 'text': s['text']}
+        for s in (raw_segments if isinstance(raw_segments, list) else [])
+        if isinstance(s, dict) and isinstance(s.get('text'), str) and s['text'].strip()
+    ]
+    if not segments and payload['text'].strip():
+        segments = [{'start': None, 'end': None, 'text': payload['text']}]
+    return {
+        'language': payload.get('language'),
+        'language_probability': payload.get('language_probability'),
+        'transcription': segments,
+    }
 
 
 @app.post("/api/llm/answer")

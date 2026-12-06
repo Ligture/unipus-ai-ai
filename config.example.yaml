@@ -26,8 +26,18 @@ model: "deepseek-v4-flash"
 # 服务器配置
 # ===========================================
 
-# Whisper 语音识别模型路径
+# 本地 Whisper 语音识别模型路径
 whisper_model: "./base"
+
+# 音频和视频转录。local 使用 Whisper，api 通过 FFmpeg 转为 MP3 后上传。
+asr:
+  backend: "local"
+  api:
+    base_url: "https://openrouter.ai/api/v1"
+    api_key: ""  # 留空时从 OPENROUTER_API_KEY 环境变量读取
+    model: "openai/whisper-large-v3-turbo"
+    response_format: "verbose_json"  # 需要时间戳时使用，模型只返回文本时改用 json
+    timeout: 90  # 秒
 
 # 转录结果持久缓存；同路径替换 Whisper 模型时递增 version
 transcription_cache:
@@ -75,6 +85,8 @@ proxy:
   media_enabled: false
   # TTS API 请求是否走代理
   tts_enabled: false
+  # 音频识别 API 请求是否走代理
+  asr_enabled: false
   # 各类请求共用下方代理地址
   # HTTP代理地址，如 http://127.0.0.1:7890
   http: ""

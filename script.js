@@ -1772,6 +1772,9 @@
 
                 formattedTranscript = responseJson.transcription.map(s => {
                     if (s && typeof s.text !== 'undefined') {
+                        if (typeof s.start !== 'number' || typeof s.end !== 'number') {
+                            return s.text.trim();
+                        }
                         return `[${formatTime(s.start)} → ${formatTime(s.end)}] ${s.text.trim()}`;
                     }
                     return '';
